@@ -13,6 +13,7 @@ import time
 import uuid
 
 import psycopg
+import bcrypt
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
@@ -89,7 +90,12 @@ def native(passwords):
         wf=dict(id='NativeFixture001',name='Synthetic native acceptance',active=False,nodes=nodes,connections={a['name']:{'main':[[dict(node=b['name'],type='main',index=0)]]} for a,b in zip(nodes,nodes[1:])},settings={'executionOrder':'v1'})
         for name,value in [('credentials.json',creds),('workflow.json',wf)]:
             dest=p/name;dest.write_text(json.dumps(value));dest.chmod(0o600)
-        cmd=['docker','run','--rm','--network',network,'--user',f'{os.getuid()}:{os.getgid()}','--cap-drop=ALL','--security-opt=no-new-privileges','--tmpfs','/tmp:rw,nosuid,nodev,mode=1777','--mount',f'type=bind,src={p},dst=/fixture,readonly','-e','HOME=/tmp','-e','N8N_USER_FOLDER=/tmp','-e','N8N_DIAGNOSTICS_ENABLED=false','-e','N8N_VERSION_NOTIFICATIONS_ENABLED=false','-e','N8N_PERSONALIZATION_ENABLED=false','-e','N8N_TEMPLATES_ENABLED=false','--entrypoint','/bin/sh',IMAGE,'-c','echo STAGE:credentials; n8n import:credentials --input=/fixture/credentials.json --include=id,name,type,data,usageScope >/tmp/import-credentials.log 2>&1 || { cat /tmp/import-credentials.log >&2; exit 21; }; echo STAGE:workflow; n8n import:workflow --input=/fixture/workflow.json >/tmp/import-workflow.log 2>&1 || { cat /tmp/import-workflow.log >&2; exit 22; }; echo STAGE:execute; n8n execute --id=NativeFixture001 --rawOutput']
+        owner_hash=bcrypt.hashpw(secrets.token_bytes(32).hex().encode(),bcrypt.gensalt(rounds=12)).decode()
+        owner_env={'N8N_INSTANCE_OWNER_MANAGED_BY_ENV':'true','N8N_INSTANCE_OWNER_EMAIL':'fixture-owner@example.invalid','N8N_INSTANCE_OWNER_FIRST_NAME':'Fixture','N8N_INSTANCE_OWNER_LAST_NAME':'Owner','N8N_INSTANCE_OWNER_PASSWORD_HASH':owner_hash,'N8N_LISTEN_ADDRESS':'127.0.0.1','N8N_PORT':'5678','N8N_LOG_LEVEL':'debug'}
+        bootstrap="set -eu\necho STAGE:bootstrap\nn8n start >/tmp/bootstrap.log 2>&1 &\nserver=$!\ntrap 'kill \"$server\" 2>/dev/null || true; wait \"$server\" 2>/dev/null || true' EXIT\ni=0\nuntil node -e 'fetch(\"http://127.0.0.1:5678/healthz/readiness\").then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))' >/dev/null 2>&1; do\n  if ! kill -0 \"$server\" 2>/dev/null || [ \"$i\" -ge 90 ]; then cat /tmp/bootstrap.log >&2; exit 20; fi\n  i=$((i+1)); sleep 1\ndone\nkill \"$server\"\nwait \"$server\" || true\ntrap - EXIT\necho STAGE:credentials\nn8n import:credentials --input=/fixture/credentials.json >/tmp/import-credentials.log 2>&1 || { cat /tmp/import-credentials.log >&2; exit 21; }\ngrep -q 'Successfully imported 2 credentials' /tmp/import-credentials.log || { cat /tmp/import-credentials.log >&2; exit 24; }\necho STAGE:workflow\nn8n import:workflow --input=/fixture/workflow.json >/tmp/import-workflow.log 2>&1 || { cat /tmp/import-workflow.log >&2; exit 22; }\necho STAGE:execute\nn8n execute --id=NativeFixture001 --rawOutput"
+        cmd=['docker','run','--rm','--network',network,'--user',f'{os.getuid()}:{os.getgid()}','--cap-drop=ALL','--security-opt=no-new-privileges','--tmpfs','/tmp:rw,nosuid,nodev,mode=1777','--mount',f'type=bind,src={p},dst=/fixture,readonly','-e','HOME=/tmp','-e','N8N_USER_FOLDER=/tmp','-e','N8N_DIAGNOSTICS_ENABLED=false','-e','N8N_VERSION_NOTIFICATIONS_ENABLED=false','-e','N8N_PERSONALIZATION_ENABLED=false','-e','N8N_TEMPLATES_ENABLED=false']
+        for k,v in owner_env.items(): cmd.extend(['-e',k+'='+v])
+        cmd.extend(['--entrypoint','/bin/sh',IMAGE,'-c',bootstrap])
         r=subprocess.run(cmd,capture_output=True,text=True,timeout=300)
         print('native CLI exit:',r.returncode,'stdout SHA256:',hashlib.sha256(r.stdout.encode()).hexdigest(),flush=True)
         # Never emit credential-bearing raw output; diagnostics are restricted flags.
@@ -103,11 +109,11 @@ def native(passwords):
             # The only input credentials are random, disposable fixture values.
             # Report bounded error lines after removing those values and opaque strings.
             diagnostic=r.stdout+'\n'+r.stderr
-            for secret in passwords.values(): diagnostic=diagnostic.replace(secret,'[redacted]')
+            for secret in [*passwords.values(),owner_hash]: diagnostic=diagnostic.replace(secret,'[redacted]')
             diagnostic=re.sub(r'[A-Za-z0-9+/=_-]{32,}','[opaque]',diagnostic)
             lines=[line for line in diagnostic.splitlines() if re.search(r'error|failed|constraint|invalid|exception',line,re.I)]
             print('native diagnostic:',json.dumps([line[:400] for line in lines[-12:]]),flush=True)
-        print('native stages:',[line for line in r.stdout.splitlines() if line in ('STAGE:credentials','STAGE:workflow','STAGE:execute')],flush=True)
+        print('native stages:',[line for line in r.stdout.splitlines() if line in ('STAGE:bootstrap','STAGE:credentials','STAGE:workflow','STAGE:execute')],flush=True)
         check('native CLI exit',r.returncode==0)
         actual=extract(r.stdout)
         check('native exact receipts',actual==EXPECTED)
