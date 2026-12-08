@@ -62,20 +62,43 @@ def child(key,phase):
     # Abrupt exit of this disposable CI client only.
     os._exit(91)
 def extract(raw):
+    # n8n execute logs the JSON result through its logger. Handle both plain
+    # JSON and the documented JSON log envelope containing a message string.
+    raw=re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]','',raw)
     decoder=json.JSONDecoder()
-    for i,line in enumerate(raw.splitlines()):
-        if not line.lstrip().startswith('{'): continue
-        try:
-            obj,_=decoder.raw_decode('\n'.join(raw.splitlines()[i:]).lstrip())
-            rd=obj.get('data',obj)['resultData']['runData']
-            out={}
-            for name in EXPECTED:
-                value=rd[name][0]['data']['main'][0][0]['json']['receipt']
-                out[name]=json.loads(value)['decision'] if isinstance(value,str) else value['decision']
-            return out
-        except (ValueError,KeyError,IndexError,TypeError): continue
-    raise AssertionError('Native n8n receipt output missing')
-def native(passwords):
+    found=[]
+    diagnostics=[]
+    def inspect(obj,depth=0):
+        if depth>4 or not isinstance(obj,dict): return
+        data=obj.get('data',obj)
+        if isinstance(data,dict) and isinstance(data.get('resultData'),dict):
+            result=data['resultData']
+            rd=result.get('runData',{})
+            diagnostics.append({'status':obj.get('status'),'finished':obj.get('finished'),'has_error':bool(result.get('error')),'nodes':{name:len(rd[name]) for name in EXPECTED if name in rd}})
+            if result.get('error') or obj.get('status') not in ('success',None) or obj.get('finished') is False: return
+            try:
+                out={}
+                for name in EXPECTED:
+                    value=rd[name][0]['data']['main'][0][0]['json']['receipt']
+                    out[name]=json.loads(value)['decision'] if isinstance(value,str) else value['decision']
+                found.append(out)
+            except (ValueError,KeyError,IndexError,TypeError): pass
+        for key in ('message','msg','data','result','execution'):
+            nested=obj.get(key)
+            if isinstance(nested,str):
+                try: inspect(json.loads(nested),depth+1)
+                except ValueError: pass
+            elif isinstance(nested,dict): inspect(nested,depth+1)
+    for match in re.finditer(r'\{',raw):
+        try: obj,_=decoder.raw_decode(raw,match.start())
+        except ValueError: continue
+        inspect(obj)
+        if found: break
+    if not found:
+        print('native output shape:',json.dumps(diagnostics[-5:]),'bytes:',len(raw.encode()),flush=True)
+        raise AssertionError('Native n8n receipt output missing')
+    return found[0]
+def native(passwords,admin):
     network=os.environ['SERVICE_NETWORK']
     assert network.startswith('github_network_')
     with tempfile.TemporaryDirectory(prefix='atomic-fixture-') as directory:
@@ -92,7 +115,7 @@ def native(passwords):
             dest=p/name;dest.write_text(json.dumps(value));dest.chmod(0o600)
         owner_hash=bcrypt.hashpw(secrets.token_bytes(32).hex().encode(),bcrypt.gensalt(rounds=12)).decode()
         owner_env={'N8N_INSTANCE_OWNER_MANAGED_BY_ENV':'true','N8N_INSTANCE_OWNER_EMAIL':'fixture-owner@example.invalid','N8N_INSTANCE_OWNER_FIRST_NAME':'Fixture','N8N_INSTANCE_OWNER_LAST_NAME':'Owner','N8N_INSTANCE_OWNER_PASSWORD_HASH':owner_hash,'N8N_LISTEN_ADDRESS':'127.0.0.1','N8N_PORT':'5678','N8N_LOG_LEVEL':'debug'}
-        bootstrap="set -eu\necho STAGE:bootstrap\nn8n start >/tmp/bootstrap.log 2>&1 &\nserver=$!\ntrap 'kill \"$server\" 2>/dev/null || true; wait \"$server\" 2>/dev/null || true' EXIT\ni=0\nuntil node -e 'fetch(\"http://127.0.0.1:5678/healthz/readiness\").then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))' >/dev/null 2>&1; do\n  if ! kill -0 \"$server\" 2>/dev/null || [ \"$i\" -ge 90 ]; then cat /tmp/bootstrap.log >&2; exit 20; fi\n  i=$((i+1)); sleep 1\ndone\nkill \"$server\"\nwait \"$server\" || true\ntrap - EXIT\necho STAGE:credentials\nn8n import:credentials --input=/fixture/credentials.json >/tmp/import-credentials.log 2>&1 || { cat /tmp/import-credentials.log >&2; exit 21; }\ngrep -q 'Successfully imported 2 credentials' /tmp/import-credentials.log || { cat /tmp/import-credentials.log >&2; exit 24; }\necho STAGE:workflow\nn8n import:workflow --input=/fixture/workflow.json >/tmp/import-workflow.log 2>&1 || { cat /tmp/import-workflow.log >&2; exit 22; }\necho STAGE:execute\nn8n execute --id=NativeFixture001 --rawOutput"
+        bootstrap="set -eu\necho STAGE:bootstrap\nn8n start >/tmp/bootstrap.log 2>&1 &\nserver=$!\ntrap 'kill \"$server\" 2>/dev/null || true; wait \"$server\" 2>/dev/null || true' EXIT\ni=0\nuntil node -e 'fetch(\"http://127.0.0.1:5678/healthz/readiness\").then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))' >/dev/null 2>&1; do\n  if ! kill -0 \"$server\" 2>/dev/null || [ \"$i\" -ge 90 ]; then cat /tmp/bootstrap.log >&2; exit 20; fi\n  i=$((i+1)); sleep 1\ndone\nkill \"$server\"\nwait \"$server\" || true\ntrap - EXIT\necho STAGE:credentials\nn8n import:credentials --input=/fixture/credentials.json >/tmp/import-credentials.log 2>&1 || { cat /tmp/import-credentials.log >&2; exit 21; }\ngrep -q 'Successfully imported 2 credentials' /tmp/import-credentials.log || { cat /tmp/import-credentials.log >&2; exit 24; }\necho STAGE:workflow\nn8n import:workflow --input=/fixture/workflow.json >/tmp/import-workflow.log 2>&1 || { cat /tmp/import-workflow.log >&2; exit 22; }\necho STAGE:execute\nN8N_LOG_FORMAT=json N8N_LOG_LEVEL=info n8n execute --id=NativeFixture001 --rawOutput"
         cmd=['docker','run','--rm','--network',network,'--user',f'{os.getuid()}:{os.getgid()}','--cap-drop=ALL','--security-opt=no-new-privileges','--tmpfs','/tmp:rw,nosuid,nodev,mode=1777','--mount',f'type=bind,src={p},dst=/fixture,readonly','-e','HOME=/tmp','-e','N8N_USER_FOLDER=/tmp','-e','N8N_DIAGNOSTICS_ENABLED=false','-e','N8N_VERSION_NOTIFICATIONS_ENABLED=false','-e','N8N_PERSONALIZATION_ENABLED=false','-e','N8N_TEMPLATES_ENABLED=false']
         for k,v in owner_env.items(): cmd.extend(['-e',k+'='+v])
         cmd.extend(['--entrypoint','/bin/sh',IMAGE,'-c',bootstrap])
@@ -115,7 +138,10 @@ def native(passwords):
             print('native diagnostic:',json.dumps([line[:400] for line in lines[-12:]]),flush=True)
         print('native stages:',[line for line in r.stdout.splitlines() if line in ('STAGE:bootstrap','STAGE:credentials','STAGE:workflow','STAGE:execute')],flush=True)
         check('native CLI exit',r.returncode==0)
-        actual=extract(r.stdout)
+        native_state=state(admin,'demo-native')
+        print('native database state:',native_state,flush=True)
+        check('native stored effect exactly once',native_state==(1,1,1,'DONE'))
+        actual=extract(r.stdout+'\n'+r.stderr)
         check('native exact receipts',actual==EXPECTED)
         print('native decisions:',json.dumps(actual,sort_keys=True),flush=True)
 def main():
@@ -161,8 +187,7 @@ def main():
                 while state(admin,k)!=expected and time.monotonic()<deadline: time.sleep(.05)
                 check('state after interruption '+phase,state(admin,k)==expected)
                 check('automatic bounded retry '+phase,apply(w,k)['decision']==('applied' if phase=='before' else 'already_applied') and state(admin,k)==(1,1,1,'DONE'))
-            native(passwords)
-            check('native stored effect exactly once',state(admin,'demo-native')==(1,1,1,'DONE'))
+            native(passwords,admin)
             counts=admin.execute("SELECT (SELECT count(*) FROM fixture.receipts),(SELECT count(*) FROM fixture.jobs),(SELECT count(*) FROM fixture.effects),(SELECT count(*) FROM fixture.jobs WHERE state<>'DONE')").fetchone()
             check('final ledger invariants',counts==(8,8,8,0))
             print('ALL CHECKS PASSED',counts,flush=True)
