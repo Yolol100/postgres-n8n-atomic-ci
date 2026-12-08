@@ -1,0 +1,44 @@
+name: Isolated PostgreSQL and n8n acceptance
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: atomic-fixture
+  cancel-in-progress: false
+jobs:
+  acceptance:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: atomic_ci
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: disposable-ci-fixture-only
+        options: >-
+          --health-cmd "pg_isready -U postgres -d atomic_ci"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+        ports:
+          - 5432/tcp
+    env:
+      FIXTURE_SCOPE: isolated-service-only
+      PGHOST: 127.0.0.1
+      PGPORT: ${{ job.services.postgres.ports[5432] }}
+      PGDATABASE: atomic_ci
+      PGPASSWORD: disposable-ci-fixture-only
+      SERVICE_NETWORK: ${{ job.services.postgres.network }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare test dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/atomic-venv"
+          "$RUNNER_TEMP/atomic-venv/bin/pip" install 'psycopg[binary]==3.2.9'
+          docker image inspect postgres:17 --format '{{.Id}}'
+      - name: Run database and native n8n acceptance
+        run: |
+          "$RUNNER_TEMP/atomic-venv/bin/python" acceptance.py
