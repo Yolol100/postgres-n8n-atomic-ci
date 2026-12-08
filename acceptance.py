@@ -100,6 +100,13 @@ def native(passwords):
             # Emit only structural error signatures; no raw credential or environment output.
             signatures=re.findall(r'(?:NOT NULL|CHECK|UNIQUE|FOREIGN KEY) constraint failed(?:: [A-Za-z0-9_.-]+)?|SQLITE_[A-Z_]+|(?:Migration|migration) [A-Za-z0-9_]+ failed|Failed to find owner|Unknown flag: [A-Za-z0-9_-]+|invalid input syntax for type [A-Za-z0-9_]+',r.stdout+'\n'+r.stderr,re.IGNORECASE)
             print('native structural errors:',sorted(set(signatures)),flush=True)
+            # The only input credentials are random, disposable fixture values.
+            # Report bounded error lines after removing those values and opaque strings.
+            diagnostic=r.stdout+'\n'+r.stderr
+            for secret in passwords.values(): diagnostic=diagnostic.replace(secret,'[redacted]')
+            diagnostic=re.sub(r'[A-Za-z0-9+/=_-]{32,}','[opaque]',diagnostic)
+            lines=[line for line in diagnostic.splitlines() if re.search(r'error|failed|constraint|invalid|exception',line,re.I)]
+            print('native diagnostic:',json.dumps([line[:400] for line in lines[-12:]]),flush=True)
         print('native stages:',[line for line in r.stdout.splitlines() if line in ('STAGE:credentials','STAGE:workflow','STAGE:execute')],flush=True)
         check('native CLI exit',r.returncode==0)
         actual=extract(r.stdout)
