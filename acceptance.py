@@ -1,0 +1,157 @@
+"""Public, standalone synthetic CI fixture. Never connect to production."""
+import concurrent.futures as cf
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+import psycopg
+from psycopg import sql
+from psycopg.types.json import Jsonb
+
+ROOT = Path(__file__).resolve().parent
+DB = 'atomic_ci'
+ROLES = {r:'fixture_'+r for r in ('owner','submitter','worker')}
+BASE = dict(workflowId='demo-workflow', revision='demo-v1', criterion='atomic-demo', status='PASS', proof='synthetic-proof', proofHash='a'*64)
+IMAGE = 'ghcr.io/n8n-io/n8n@sha256:099941b764c43f6f3acd2683714fe32abb3a7eb3a2f3cb9ace1c7ad9bd0d668d'
+EXPECTED = {'Atomic accept':'accepted','Atomic replay':'replay','Atomic conflict':'conflict','Apply effect':'applied','Repeat effect':'already_applied'}
+def require_scope():
+    assert os.environ.get('GITHUB_ACTIONS')=='true' and os.environ.get('RUNNER_ENVIRONMENT')=='github-hosted'
+    assert os.environ.get('FIXTURE_SCOPE')=='isolated-service-only' and os.environ.get('PGHOST')=='127.0.0.1' and os.environ.get('PGDATABASE')==DB and os.environ.get('PGPORT','').isdigit()
+def check(name, value):
+    if not value: raise AssertionError(name)
+    print('PASS',name,flush=True)
+def payload(key, **changes): return {**BASE,'receiptKey':key,**changes}
+def connect(user,password,autocommit=True):
+    return psycopg.connect(host='127.0.0.1',port=int(os.environ['PGPORT']),dbname=DB,user=user,password=password,connect_timeout=5,options='-c statement_timeout=15000 -c lock_timeout=10000',autocommit=autocommit)
+def submit(c,p): return c.execute('SELECT fixture.submit(%s)',(Jsonb(p),)).fetchone()[0]
+def apply(c,k): return c.execute('SELECT fixture.apply_one(%s)',(k,)).fetchone()[0]
+def state(c,k):
+    return c.execute('SELECT (SELECT count(*) FROM fixture.receipts WHERE receipt_key=%s),(SELECT count(*) FROM fixture.jobs WHERE receipt_key=%s),(SELECT count(*) FROM fixture.effects WHERE receipt_key=%s),(SELECT state FROM fixture.jobs WHERE receipt_key=%s)',(k,)*4).fetchone()
+def race(admin,user,pw,op,x,y,expected):
+    with connect(user,pw,False) as a, connect(user,pw) as b:
+        first=op(a,x)
+        with cf.ThreadPoolExecutor(max_workers=1) as pool:
+            f=pool.submit(op,b,y)
+            overlap=False
+            try:
+                deadline=time.monotonic()+6
+                while time.monotonic()<deadline:
+                    if a.info.backend_pid in admin.execute('SELECT pg_blocking_pids(%s)',(b.info.backend_pid,)).fetchone()[0]:
+                        overlap=True
+                        break
+                    time.sleep(.05)
+                a.commit()
+                second=f.result(timeout=16)
+            finally:
+                a.rollback()
+        return overlap and (first['decision'],second['decision'])==expected
+def child(key,phase):
+    require_scope()
+    c=connect(ROLES['worker'],os.environ['FIXTURE_CHILD_PASSWORD'],False)
+    if apply(c,key)['decision']!='applied': sys.exit(3)
+    if phase=='after': c.commit()
+    # Abrupt exit of this disposable CI client only.
+    os._exit(91)
+def extract(raw):
+    decoder=json.JSONDecoder()
+    for i,line in enumerate(raw.splitlines()):
+        if not line.lstrip().startswith('{'): continue
+        try:
+            obj,_=decoder.raw_decode('\n'.join(raw.splitlines()[i:]).lstrip())
+            rd=obj.get('data',obj)['resultData']['runData']
+            out={}
+            for name in EXPECTED:
+                value=rd[name][0]['data']['main'][0][0]['json']['receipt']
+                out[name]=json.loads(value)['decision'] if isinstance(value,str) else value['decision']
+            return out
+        except (ValueError,KeyError,IndexError,TypeError): continue
+    raise AssertionError('Native n8n receipt output missing')
+def native(passwords):
+    network=os.environ['SERVICE_NETWORK']
+    assert network.startswith('github_network_')
+    with tempfile.TemporaryDirectory(prefix='atomic-fixture-') as directory:
+        p=Path(directory)
+        ids={'submitter':'FixtureSubmit01','worker':'FixtureWorker01'}
+        creds=[dict(id=ids[r],name='Fixture '+r,type='postgres',data=dict(host='postgres',port=5432,database=DB,user=ROLES[r],password=passwords[r],ssl='disable',sshTunnel=False)) for r in ids]
+        key='demo-native'
+        specs=[('Atomic accept','submitter','SELECT fixture.submit($1::jsonb) AS receipt;',json.dumps(payload(key))),('Atomic replay','submitter','SELECT fixture.submit($1::jsonb) AS receipt;',json.dumps(payload(key))),('Atomic conflict','submitter','SELECT fixture.submit($1::jsonb) AS receipt;',json.dumps(payload(key,proof='changed'))),('Apply effect','worker','SELECT fixture.apply_one($1::text) AS receipt;',key),('Repeat effect','worker','SELECT fixture.apply_one($1::text) AS receipt;',key)]
+        nodes=[dict(id=str(uuid.uuid4()),name='Manual test',type='n8n-nodes-base.manualTrigger',typeVersion=1,position=[0,0],parameters={})]
+        for i,(name,role,query,arg) in enumerate(specs,1):
+            nodes.append(dict(id=str(uuid.uuid4()),name=name,type='n8n-nodes-base.postgres',typeVersion=2.9,position=[i*220,0],parameters=dict(resource='database',operation='executeQuery',query=query,options=dict(queryBatching='single',connectionTimeout=10,queryReplacement='={{ '+json.dumps([arg])+' }}')),credentials={'postgres':{'id':ids[role],'name':'Fixture '+role}}))
+        wf=dict(id='NativeFixture001',name='Synthetic native acceptance',active=False,nodes=nodes,connections={a['name']:{'main':[[dict(node=b['name'],type='main',index=0)]]} for a,b in zip(nodes,nodes[1:])},settings={'executionOrder':'v1'})
+        for name,value in [('credentials.json',creds),('workflow.json',wf)]:
+            dest=p/name;dest.write_text(json.dumps(value));dest.chmod(0o600)
+        cmd=['docker','run','--rm','--network',network,'--user',f'{os.getuid()}:{os.getgid()}','--cap-drop=ALL','--security-opt=no-new-privileges','--tmpfs','/tmp:rw,nosuid,nodev,mode=1777','--mount',f'type=bind,src={p},dst=/fixture,readonly','-e','HOME=/tmp','-e','N8N_USER_FOLDER=/tmp/profile','-e','N8N_DIAGNOSTICS_ENABLED=false','-e','N8N_VERSION_NOTIFICATIONS_ENABLED=false','-e','N8N_PERSONALIZATION_ENABLED=false','-e','N8N_TEMPLATES_ENABLED=false','--entrypoint','/bin/sh',IMAGE,'-c','n8n import:credentials --input=/fixture/credentials.json >/tmp/import-credentials.log 2>&1 && n8n import:workflow --input=/fixture/workflow.json >/tmp/import-workflow.log 2>&1 && n8n execute --id=NativeFixture001 --rawOutput']
+        r=subprocess.run(cmd,capture_output=True,text=True,timeout=300)
+        print('native CLI exit:',r.returncode,'stdout SHA256:',hashlib.sha256(r.stdout.encode()).hexdigest(),flush=True)
+        # Never emit credential-bearing raw output; diagnostics are restricted flags.
+        if r.returncode!=0:
+            output=(r.stdout+r.stderr).lower()
+            print('native error flags:',{s:s in output for s in ['permission denied','credential','not found','econnrefused','authentication failed','unknown option','error']},flush=True)
+        check('native CLI exit',r.returncode==0)
+        actual=extract(r.stdout)
+        check('native exact receipts',actual==EXPECTED)
+        print('native decisions:',json.dumps(actual,sort_keys=True),flush=True)
+def main():
+    require_scope()
+    passwords={r:secrets.token_hex(24) for r in ROLES}
+    with connect('postgres',os.environ['PGPASSWORD']) as admin:
+        check('fresh PostgreSQL 17 fixture',admin.execute("SELECT current_database()=%s AND current_setting('server_version_num')::int BETWEEN 170000 AND 179999 AND NOT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname='fixture') AND NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname LIKE 'fixture_%%')",(DB,)).fetchone()[0])
+        for role,name in ROLES.items():
+            admin.execute(sql.SQL('CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT PASSWORD {}').format(sql.Identifier(name),sql.Literal(passwords[role])))
+        admin.execute('GRANT CREATE ON DATABASE atomic_ci TO fixture_owner')
+        with connect(ROLES['owner'],passwords['owner']) as owner: owner.execute((ROOT/'schema.sql').read_text(),prepare=False)
+        with connect(ROLES['submitter'],passwords['submitter']) as s,connect(ROLES['worker'],passwords['worker']) as w:
+            key='demo-valid'
+            check('accept replay conflict',[submit(s,payload(key))['decision'],submit(s,payload(key))['decision'],submit(s,payload(key,proof='changed'))['decision']]==['accepted','replay','conflict'])
+            check('receipt and job atomic',state(admin,key)==(1,1,0,'PENDING'))
+            for exp,change in [('wrong_workflow',{'workflowId':'bad'}),('stale_revision',{'revision':'bad'}),('deferred',{'criterion':'deferred-demo'}),('unknown_criterion',{'criterion':'bad'}),('invalid_status',{'status':'bad'}),('missing_proof',{'proof':''}),('wrong_hash',{'proofHash':'bad'})]:
+                k='demo-invalid-'+exp
+                check(exp,submit(s,payload(k,**change))['decision']==exp and state(admin,k)==(0,0,0,None))
+            check('invalid_id',submit(s,payload(''))['decision']=='invalid_id')
+            for conn,query in [(s,"SELECT fixture.apply_one('demo-valid')"),(w,"SELECT fixture.submit('{}'::jsonb)"),(s,'SELECT * FROM fixture.receipts'),(w,'SELECT * FROM fixture.jobs')]:
+                try: conn.execute(query)
+                except psycopg.errors.InsufficientPrivilege: pass
+                else: raise AssertionError('role boundary not enforced')
+            check('four negative role checks',True)
+            check('first effect once',apply(w,key)['decision']=='applied' and apply(w,key)['decision']=='already_applied' and state(admin,key)==(1,1,1,'DONE'))
+            for suffix,proof,expected in [('duplicate','synthetic-proof','replay'),('conflict','changed','conflict')]:
+                k='demo-overlap-'+suffix
+                check('actual transaction overlap '+suffix,race(admin,ROLES['submitter'],passwords['submitter'],submit,payload(k),payload(k,proof=proof),('accepted',expected)))
+                check('one persisted receipt '+suffix,state(admin,k)==(1,1,0,'PENDING'))
+                check('one effect '+suffix,apply(w,k)['decision']=='applied' and state(admin,k)==(1,1,1,'DONE'))
+            k='demo-worker-overlap';submit(s,payload(k))
+            check('actual worker lock overlap',race(admin,ROLES['worker'],passwords['worker'],apply,k,k,('applied','already_applied')) and state(admin,k)==(1,1,1,'DONE'))
+            k='demo-submit-rollback'
+            with connect(ROLES['submitter'],passwords['submitter'],False) as abandoned:
+                submit(abandoned,payload(k));abandoned.rollback()
+            check('receipt and job rollback',state(admin,k)==(0,0,0,None) and submit(s,payload(k))['decision']=='accepted' and apply(w,k)['decision']=='applied')
+            for phase in ('before','after'):
+                k='demo-crash-'+phase;submit(s,payload(k))
+                result=subprocess.run([sys.executable,__file__,'--child',k,phase],env=dict(os.environ,FIXTURE_CHILD_PASSWORD=passwords['worker']),capture_output=True,timeout=20)
+                check('abrupt client exit '+phase,result.returncode==91)
+                expected=(1,1,0,'PENDING') if phase=='before' else (1,1,1,'DONE')
+                deadline=time.monotonic()+5
+                while state(admin,k)!=expected and time.monotonic()<deadline: time.sleep(.05)
+                check('state after interruption '+phase,state(admin,k)==expected)
+                check('automatic bounded retry '+phase,apply(w,k)['decision']==('applied' if phase=='before' else 'already_applied') and state(admin,k)==(1,1,1,'DONE'))
+            native(passwords)
+            check('native stored effect exactly once',state(admin,'demo-native')==(1,1,1,'DONE'))
+            counts=admin.execute("SELECT (SELECT count(*) FROM fixture.receipts),(SELECT count(*) FROM fixture.jobs),(SELECT count(*) FROM fixture.effects),(SELECT count(*) FROM fixture.jobs WHERE state<>'DONE')").fetchone()
+            check('final ledger invariants',counts==(8,8,8,0))
+            print('ALL CHECKS PASSED',counts,flush=True)
+if __name__=='__main__':
+    try:
+        if len(sys.argv)==4 and sys.argv[1]=='--child': child(sys.argv[2],sys.argv[3])
+        elif len(sys.argv)==1: main()
+        else: sys.exit(2)
+    except Exception as exc:
+        print('FAILED:',type(exc).__name__,str(exc) if isinstance(exc,AssertionError) else '',flush=True)
+        sys.exit(1)
