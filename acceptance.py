@@ -3,6 +3,7 @@ import concurrent.futures as cf
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import subprocess
@@ -79,7 +80,7 @@ def native(passwords):
     with tempfile.TemporaryDirectory(prefix='atomic-fixture-') as directory:
         p=Path(directory)
         ids={'submitter':'FixtureSubmit01','worker':'FixtureWorker01'}
-        creds=[dict(id=ids[r],name='Fixture '+r,type='postgres',data=dict(host='postgres',port=5432,database=DB,user=ROLES[r],password=passwords[r],ssl='disable',sshTunnel=False)) for r in ids]
+        creds=[dict(id=ids[r],name='Fixture '+r,type='postgres',usageScope='project',data=dict(host='postgres',port=5432,database=DB,user=ROLES[r],password=passwords[r],ssl='disable',sshTunnel=False)) for r in ids]
         key='demo-native'
         specs=[('Atomic accept','submitter','SELECT fixture.submit($1::jsonb) AS receipt;',json.dumps(payload(key))),('Atomic replay','submitter','SELECT fixture.submit($1::jsonb) AS receipt;',json.dumps(payload(key))),('Atomic conflict','submitter','SELECT fixture.submit($1::jsonb) AS receipt;',json.dumps(payload(key,proof='changed'))),('Apply effect','worker','SELECT fixture.apply_one($1::text) AS receipt;',key),('Repeat effect','worker','SELECT fixture.apply_one($1::text) AS receipt;',key)]
         nodes=[dict(id=str(uuid.uuid4()),name='Manual test',type='n8n-nodes-base.manualTrigger',typeVersion=1,position=[0,0],parameters={})]
@@ -88,13 +89,17 @@ def native(passwords):
         wf=dict(id='NativeFixture001',name='Synthetic native acceptance',active=False,nodes=nodes,connections={a['name']:{'main':[[dict(node=b['name'],type='main',index=0)]]} for a,b in zip(nodes,nodes[1:])},settings={'executionOrder':'v1'})
         for name,value in [('credentials.json',creds),('workflow.json',wf)]:
             dest=p/name;dest.write_text(json.dumps(value));dest.chmod(0o600)
-        cmd=['docker','run','--rm','--network',network,'--user',f'{os.getuid()}:{os.getgid()}','--cap-drop=ALL','--security-opt=no-new-privileges','--tmpfs','/tmp:rw,nosuid,nodev,mode=1777','--mount',f'type=bind,src={p},dst=/fixture,readonly','-e','HOME=/tmp','-e','N8N_USER_FOLDER=/tmp','-e','N8N_DIAGNOSTICS_ENABLED=false','-e','N8N_VERSION_NOTIFICATIONS_ENABLED=false','-e','N8N_PERSONALIZATION_ENABLED=false','-e','N8N_TEMPLATES_ENABLED=false','--entrypoint','/bin/sh',IMAGE,'-c','echo STAGE:credentials; n8n import:credentials --input=/fixture/credentials.json >/tmp/import-credentials.log 2>&1 || { cat /tmp/import-credentials.log >&2; exit 21; }; echo STAGE:workflow; n8n import:workflow --input=/fixture/workflow.json >/tmp/import-workflow.log 2>&1 || { cat /tmp/import-workflow.log >&2; exit 22; }; echo STAGE:execute; n8n execute --id=NativeFixture001 --rawOutput']
+        cmd=['docker','run','--rm','--network',network,'--user',f'{os.getuid()}:{os.getgid()}','--cap-drop=ALL','--security-opt=no-new-privileges','--tmpfs','/tmp:rw,nosuid,nodev,mode=1777','--mount',f'type=bind,src={p},dst=/fixture,readonly','-e','HOME=/tmp','-e','N8N_USER_FOLDER=/tmp','-e','N8N_DIAGNOSTICS_ENABLED=false','-e','N8N_VERSION_NOTIFICATIONS_ENABLED=false','-e','N8N_PERSONALIZATION_ENABLED=false','-e','N8N_TEMPLATES_ENABLED=false','--entrypoint','/bin/sh',IMAGE,'-c','echo STAGE:credentials; n8n import:credentials --input=/fixture/credentials.json --include=id,name,type,data,usageScope >/tmp/import-credentials.log 2>&1 || { cat /tmp/import-credentials.log >&2; exit 21; }; echo STAGE:workflow; n8n import:workflow --input=/fixture/workflow.json >/tmp/import-workflow.log 2>&1 || { cat /tmp/import-workflow.log >&2; exit 22; }; echo STAGE:execute; n8n execute --id=NativeFixture001 --rawOutput']
         r=subprocess.run(cmd,capture_output=True,text=True,timeout=300)
         print('native CLI exit:',r.returncode,'stdout SHA256:',hashlib.sha256(r.stdout.encode()).hexdigest(),flush=True)
         # Never emit credential-bearing raw output; diagnostics are restricted flags.
         if r.returncode!=0:
             output=(r.stdout+r.stderr).lower()
             print('native error flags:',{s:s in output for s in ['permission denied','credential','not found','econnrefused','authentication failed','unknown option','error','failed to find owner','no such file','enoent','eacces','sqlite','migration','personal project','invalid','settings','encryption','cannot find','could not find','constraint','unsupported','not supported','user-management:reset']},flush=True)
+        if r.returncode!=0:
+            # Emit only structural error signatures; no raw credential or environment output.
+            signatures=re.findall(r'(?:NOT NULL|CHECK|UNIQUE|FOREIGN KEY) constraint failed(?:: [A-Za-z0-9_.-]+)?|SQLITE_[A-Z_]+|(?:Migration|migration) [A-Za-z0-9_]+ failed|Failed to find owner|Unknown flag: [A-Za-z0-9_-]+|invalid input syntax for type [A-Za-z0-9_]+',r.stdout+'\n'+r.stderr,re.IGNORECASE)
+            print('native structural errors:',sorted(set(signatures)),flush=True)
         print('native stages:',[line for line in r.stdout.splitlines() if line in ('STAGE:credentials','STAGE:workflow','STAGE:execute')],flush=True)
         check('native CLI exit',r.returncode==0)
         actual=extract(r.stdout)
