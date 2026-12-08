@@ -35,7 +35,7 @@ jobs:
       - name: Prepare test dependencies
         run: |
           python3 -m venv "$RUNNER_TEMP/atomic-venv"
-          "$RUNNER_TEMP/atomic-venv/bin/pip" install 'psycopg[binary]==3.2.9'
+          "$RUNNER_TEMP/atomic-venv/bin/pip" install 'psycopg[binary]==3.2.9' 'bcrypt==4.3.0'
           docker image inspect postgres:17 --format '{{.Id}}'
       - name: Run database and native n8n acceptance
         env:
