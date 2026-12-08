@@ -26,10 +26,8 @@ jobs:
     env:
       FIXTURE_SCOPE: isolated-service-only
       PGHOST: 127.0.0.1
-      PGPORT: ${{ job.services.postgres.ports[5432] }}
       PGDATABASE: atomic_ci
       PGPASSWORD: disposable-ci-fixture-only
-      SERVICE_NETWORK: ${{ job.services.postgres.network }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -40,5 +38,8 @@ jobs:
           "$RUNNER_TEMP/atomic-venv/bin/pip" install 'psycopg[binary]==3.2.9'
           docker image inspect postgres:17 --format '{{.Id}}'
       - name: Run database and native n8n acceptance
+        env:
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+          SERVICE_NETWORK: ${{ job.services.postgres.network }}
         run: |
           "$RUNNER_TEMP/atomic-venv/bin/python" acceptance.py
