@@ -88,13 +88,14 @@ def native(passwords):
         wf=dict(id='NativeFixture001',name='Synthetic native acceptance',active=False,nodes=nodes,connections={a['name']:{'main':[[dict(node=b['name'],type='main',index=0)]]} for a,b in zip(nodes,nodes[1:])},settings={'executionOrder':'v1'})
         for name,value in [('credentials.json',creds),('workflow.json',wf)]:
             dest=p/name;dest.write_text(json.dumps(value));dest.chmod(0o600)
-        cmd=['docker','run','--rm','--network',network,'--user',f'{os.getuid()}:{os.getgid()}','--cap-drop=ALL','--security-opt=no-new-privileges','--tmpfs','/tmp:rw,nosuid,nodev,mode=1777','--mount',f'type=bind,src={p},dst=/fixture,readonly','-e','HOME=/tmp','-e','N8N_USER_FOLDER=/tmp/profile','-e','N8N_DIAGNOSTICS_ENABLED=false','-e','N8N_VERSION_NOTIFICATIONS_ENABLED=false','-e','N8N_PERSONALIZATION_ENABLED=false','-e','N8N_TEMPLATES_ENABLED=false','--entrypoint','/bin/sh',IMAGE,'-c','n8n import:credentials --input=/fixture/credentials.json >/tmp/import-credentials.log 2>&1 && n8n import:workflow --input=/fixture/workflow.json >/tmp/import-workflow.log 2>&1 && n8n execute --id=NativeFixture001 --rawOutput']
+        cmd=['docker','run','--rm','--network',network,'--user',f'{os.getuid()}:{os.getgid()}','--cap-drop=ALL','--security-opt=no-new-privileges','--tmpfs','/tmp:rw,nosuid,nodev,mode=1777','--mount',f'type=bind,src={p},dst=/fixture,readonly','-e','HOME=/tmp','-e','N8N_USER_FOLDER=/tmp','-e','N8N_DIAGNOSTICS_ENABLED=false','-e','N8N_VERSION_NOTIFICATIONS_ENABLED=false','-e','N8N_PERSONALIZATION_ENABLED=false','-e','N8N_TEMPLATES_ENABLED=false','--entrypoint','/bin/sh',IMAGE,'-c','echo STAGE:credentials; n8n import:credentials --input=/fixture/credentials.json >/tmp/import-credentials.log 2>&1 || { cat /tmp/import-credentials.log >&2; exit 21; }; echo STAGE:workflow; n8n import:workflow --input=/fixture/workflow.json >/tmp/import-workflow.log 2>&1 || { cat /tmp/import-workflow.log >&2; exit 22; }; echo STAGE:execute; n8n execute --id=NativeFixture001 --rawOutput']
         r=subprocess.run(cmd,capture_output=True,text=True,timeout=300)
         print('native CLI exit:',r.returncode,'stdout SHA256:',hashlib.sha256(r.stdout.encode()).hexdigest(),flush=True)
         # Never emit credential-bearing raw output; diagnostics are restricted flags.
         if r.returncode!=0:
             output=(r.stdout+r.stderr).lower()
-            print('native error flags:',{s:s in output for s in ['permission denied','credential','not found','econnrefused','authentication failed','unknown option','error']},flush=True)
+            print('native error flags:',{s:s in output for s in ['permission denied','credential','not found','econnrefused','authentication failed','unknown option','error','failed to find owner','no such file','enoent','eacces','sqlite','migration','personal project','invalid','settings','encryption','cannot find','could not find','constraint','unsupported','not supported','user-management:reset']},flush=True)
+        print('native stages:',[line for line in r.stdout.splitlines() if line in ('STAGE:credentials','STAGE:workflow','STAGE:execute')],flush=True)
         check('native CLI exit',r.returncode==0)
         actual=extract(r.stdout)
         check('native exact receipts',actual==EXPECTED)
