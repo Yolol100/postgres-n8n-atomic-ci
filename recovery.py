@@ -28,7 +28,7 @@ def command(*args):
     return r.stdout.strip()
 
 
-def inspect_service():
+def inspect_service(require_original_port=True):
     cid = os.environ["SERVICE_CONTAINER"]
     info = json.loads(command("docker", "inspect", cid))[0]
     env = set(info["Config"]["Env"])
@@ -38,8 +38,24 @@ def inspect_service():
     assert os.environ["SERVICE_NETWORK"] in info["NetworkSettings"]["Networks"]
     assert {"POSTGRES_DB=atomic_ci", "POSTGRES_USER=postgres",
             "POSTGRES_PASSWORD=disposable-ci-fixture-only"} <= env
-    assert any(p["HostPort"] == os.environ["PGPORT"] for p in ports)
+    if require_original_port:
+        assert any(p["HostPort"] == os.environ["PGPORT"] for p in ports)
     return cid
+
+
+def refresh_service_port(cid):
+    assert inspect_service(require_original_port=False) == cid
+    info = json.loads(command("docker", "inspect", cid))[0]
+    assert info["Id"] == cid and info["State"]["Running"]
+    ports = info["NetworkSettings"]["Ports"].get("5432/tcp") or []
+    candidates = {p["HostPort"] for p in ports if p["HostIp"] in ("0.0.0.0", "127.0.0.1", "::")}
+    assert len(candidates) == 1
+    port = candidates.pop()
+    assert port.isdigit() and 1 <= int(port) <= 65535
+    changed = port != os.environ["PGPORT"]
+    os.environ["PGPORT"] = port
+    check("rediscovered exact isolated service port", inspect_service() == cid)
+    print("CI dynamic port changed:", changed, flush=True)
 
 
 def cluster_id(admin):
@@ -136,6 +152,7 @@ def service_interruption(admin, s, passwords, cid, identity):
                 command("docker", "start", cid)
     finally:
         pending.close()
+    refresh_service_port(cid)
     with wait_ready() as recovered:
         check("same PostgreSQL cluster recovered", cluster_id(recovered) == identity)
         check("uncommitted transaction rolled back after server crash",
