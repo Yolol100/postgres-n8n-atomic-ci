@@ -37,9 +37,11 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/atomic-venv"
           "$RUNNER_TEMP/atomic-venv/bin/pip" install 'psycopg[binary]==3.2.9' 'bcrypt==4.3.0'
           docker image inspect postgres:17 --format '{{.Id}}'
-      - name: Run database and native n8n acceptance
+      - name: Run targeted isolated recovery acceptance
         env:
           PGPORT: ${{ job.services.postgres.ports[5432] }}
           SERVICE_NETWORK: ${{ job.services.postgres.network }}
+          SERVICE_CONTAINER: ${{ job.services.postgres.id }}
         run: |
-          "$RUNNER_TEMP/atomic-venv/bin/python" acceptance.py
+          "$RUNNER_TEMP/atomic-venv/bin/python" -m py_compile recovery.py acceptance.py
+          "$RUNNER_TEMP/atomic-venv/bin/python" recovery.py
