@@ -1,6 +1,8 @@
 name: Isolated PostgreSQL and n8n acceptance
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
 permissions:
   contents: read
 concurrency:
