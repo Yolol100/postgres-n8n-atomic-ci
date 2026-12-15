@@ -22,7 +22,9 @@ DB = 'atomic_ci'
 ROLES = {r:'fixture_'+r for r in ('owner','submitter','worker')}
 BASE = dict(workflowId='demo-workflow', revision='demo-v1', criterion='atomic-demo', status='PASS', proof='synthetic-proof', proofHash='a'*64)
 IMAGE = 'ghcr.io/n8n-io/n8n@sha256:099941b764c43f6f3acd2683714fe32abb3a7eb3a2f3cb9ace1c7ad9bd0d668d'
-EXPECTED = {'Atomic accept':'accepted','Atomic replay':'replay','Atomic conflict':'conflict','Apply effect':'applied','Repeat effect':'already_applied'}
+EXPECTED = {'Atomic accept':'accepted','Atomic replay':'replay','Atomic conflict':'conflict','Apply effect':'applied','Repeat effect':'already_applied',
+            'Target accept':'accepted','Target conflict':'target_conflict','Target apply':'applied',
+            'Target stale':'stale_revision','Target replay':'replay','Target repeat':'already_applied'}
 def require_scope():
     assert os.environ.get('GITHUB_ACTIONS')=='true' and os.environ.get('RUNNER_ENVIRONMENT')=='github-hosted'
     assert os.environ.get('FIXTURE_SCOPE')=='isolated-service-only' and os.environ.get('PGHOST')=='127.0.0.1' and os.environ.get('PGDATABASE')==DB and os.environ.get('PGPORT','').isdigit()
@@ -36,6 +38,8 @@ def submit(c,p): return c.execute('SELECT fixture.submit(%s)',(Jsonb(p),)).fetch
 def apply(c,k): return c.execute('SELECT fixture.apply_one(%s)',(k,)).fetchone()[0]
 def state(c,k):
     return c.execute('SELECT (SELECT count(*) FROM fixture.receipts WHERE receipt_key=%s),(SELECT count(*) FROM fixture.jobs WHERE receipt_key=%s),(SELECT count(*) FROM fixture.effects WHERE receipt_key=%s),(SELECT state FROM fixture.jobs WHERE receipt_key=%s)',(k,)*4).fetchone()
+def target_revision(c,target):
+    return c.execute('SELECT revision FROM fixture.targets WHERE target_id=%s',(target,)).fetchone()[0]
 def race(admin,user,pw,op,x,y,expected):
     with connect(user,pw,False) as a, connect(user,pw) as b:
         first=op(a,x)
@@ -107,6 +111,17 @@ def native(passwords,admin):
         creds=[dict(id=ids[r],name='Fixture '+r,type='postgres',usageScope='project',data=dict(host='postgres',port=5432,database=DB,user=ROLES[r],password=passwords[r],ssl='disable',sshTunnel=False)) for r in ids]
         key='demo-native'
         specs=[('Atomic accept','submitter','SELECT fixture.submit($1::jsonb) AS receipt;',json.dumps(payload(key))),('Atomic replay','submitter','SELECT fixture.submit($1::jsonb) AS receipt;',json.dumps(payload(key))),('Atomic conflict','submitter','SELECT fixture.submit($1::jsonb) AS receipt;',json.dumps(payload(key,proof='changed'))),('Apply effect','worker','SELECT fixture.apply_one($1::text) AS receipt;',key),('Repeat effect','worker','SELECT fixture.apply_one($1::text) AS receipt;',key)]
+        target_key='demo-native-target'
+        target='demo-target-native'
+        target_payload=payload(target_key,target=target,expectedRevision=0)
+        specs.extend([
+            ('Target accept','submitter','SELECT fixture.submit($1::jsonb) AS receipt;',json.dumps(target_payload)),
+            ('Target conflict','submitter','SELECT fixture.submit($1::jsonb) AS receipt;',json.dumps(payload('demo-native-conflict',target=target,expectedRevision=0))),
+            ('Target apply','worker','SELECT fixture.apply_one($1::text) AS receipt;',target_key),
+            ('Target stale','submitter','SELECT fixture.submit($1::jsonb) AS receipt;',json.dumps(payload('demo-native-stale',target=target,expectedRevision=0))),
+            ('Target replay','submitter','SELECT fixture.submit($1::jsonb) AS receipt;',json.dumps(target_payload)),
+            ('Target repeat','worker','SELECT fixture.apply_one($1::text) AS receipt;',target_key),
+        ])
         nodes=[dict(id=str(uuid.uuid4()),name='Manual test',type='n8n-nodes-base.manualTrigger',typeVersion=1,position=[0,0],parameters={})]
         for i,(name,role,query,arg) in enumerate(specs,1):
             nodes.append(dict(id=str(uuid.uuid4()),name=name,type='n8n-nodes-base.postgres',typeVersion=2.9,position=[i*220,0],parameters=dict(resource='database',operation='executeQuery',query=query,options=dict(queryBatching='single',connectionTimeout=10,queryReplacement='={{ '+json.dumps([arg])+' }}')),credentials={'postgres':{'id':ids[role],'name':'Fixture '+role}}))
@@ -143,7 +158,79 @@ def native(passwords,admin):
         check('native stored effect exactly once',native_state==(1,1,1,'DONE'))
         actual=extract(r.stdout+'\n'+r.stderr)
         check('native exact receipts',actual==EXPECTED)
+        check('native scoped revision and one effect',
+              target_revision(admin,'demo-target-native')==1 and
+              state(admin,'demo-native-target')==(1,1,1,'DONE') and
+              state(admin,'demo-native-conflict')==(0,0,0,None) and
+              state(admin,'demo-native-stale')==(0,0,0,None))
         print('native decisions:',json.dumps(actual,sort_keys=True),flush=True)
+def scoped_target_acceptance(admin,passwords,s,w):
+    a,b='demo-target-a','demo-target-b'
+    for name,changes,decision in [
+        ('unknown',{'target':'unknown','expectedRevision':0},'invalid_target'),
+        ('missing-target',{'expectedRevision':0},'invalid_target'),
+        ('missing-revision',{'target':a},'invalid_target_revision'),
+        ('negative',{'target':a,'expectedRevision':-1},'invalid_target_revision'),
+        ('fraction',{'target':a,'expectedRevision':0.5},'invalid_target_revision'),
+        ('string',{'target':a,'expectedRevision':'0'},'invalid_target_revision'),
+    ]:
+        k='demo-target-invalid-'+name
+        check('scoped input '+name,submit(s,payload(k,**changes))['decision']==decision
+              and state(admin,k)==(0,0,0,None))
+    for conn,query in [(s,'SELECT * FROM fixture.targets'),(w,'SELECT * FROM fixture.targets'),
+                       (s,'UPDATE fixture.targets SET revision=0 WHERE false'),
+                       (w,'UPDATE fixture.targets SET revision=0 WHERE false')]:
+        try:
+            conn.execute(query)
+        except psycopg.errors.InsufficientPrivilege:
+            pass
+        else:
+            raise AssertionError('target role boundary not enforced')
+    check('scoped target role boundaries',True)
+    key='demo-target-first'
+    conflict='demo-target-conflict'
+    first=payload(key,target=a,expectedRevision=0)
+    check('different receipt keys compete for one target',
+          race(admin,ROLES['submitter'],passwords['submitter'],submit,first,
+               payload(conflict,target=a,expectedRevision=0),('accepted','target_conflict')))
+    check('losing claim has no receipt or effect',
+          state(admin,key)==(1,1,0,'PENDING') and state(admin,conflict)==(0,0,0,None)
+          and target_revision(admin,a)==0)
+    before_key='demo-target-b-before'
+    check('different target remains eligible while first target pending',
+          submit(s,payload(before_key,target=b,expectedRevision=0))['decision']=='accepted'
+          and target_revision(admin,b)==0)
+    check('target revision advances atomically with effect',
+          apply(w,key)['decision']=='applied' and target_revision(admin,a)==1
+          and state(admin,key)==(1,1,1,'DONE') and target_revision(admin,b)==0)
+    stale='demo-target-stale'
+    check('stale dynamic revision rejected with no side effects',
+          submit(s,payload(stale,target=a,expectedRevision=0))['decision']=='stale_revision'
+          and state(admin,stale)==(0,0,0,None))
+    check('exact old receipt reconciles without repeated effect',
+          submit(s,first)['decision']=='replay' and apply(w,key)['decision']=='already_applied'
+          and target_revision(admin,a)==1 and state(admin,key)==(1,1,1,'DONE'))
+    check('receipt cannot be rebound to another target or revision',
+          submit(s,payload(key,target=b,expectedRevision=0))['decision']=='conflict'
+          and submit(s,payload(key,target=a,expectedRevision=1))['decision']=='conflict'
+          and target_revision(admin,a)==1 and target_revision(admin,b)==0)
+    after_key='demo-target-a-after'
+    check('next revision eligible',submit(s,payload(after_key,target=a,expectedRevision=1))['decision']=='accepted')
+    for phase,k,target,revision in [('before',before_key,b,0),('after',after_key,a,1)]:
+        result=subprocess.run([sys.executable,__file__,'--child',k,phase],
+                              env=dict(os.environ,FIXTURE_CHILD_PASSWORD=passwords['worker']),
+                              capture_output=True,timeout=20)
+        check('scoped abrupt client exit '+phase,result.returncode==91)
+        expected=(1,1,0,'PENDING') if phase=='before' else (1,1,1,'DONE')
+        revision_at_crash=revision if phase=='before' else revision+1
+        deadline=time.monotonic()+5
+        while (state(admin,k)!=expected or target_revision(admin,target)!=revision_at_crash) and time.monotonic()<deadline:
+            time.sleep(.05)
+        check('scoped state and revision after interruption '+phase,
+              state(admin,k)==expected and target_revision(admin,target)==revision_at_crash)
+        check('scoped bounded recovery '+phase,
+              apply(w,k)['decision']==('applied' if phase=='before' else 'already_applied')
+              and state(admin,k)==(1,1,1,'DONE') and target_revision(admin,target)==revision+1)
 def main():
     require_scope()
     passwords={r:secrets.token_hex(24) for r in ROLES}
@@ -187,9 +274,13 @@ def main():
                 while state(admin,k)!=expected and time.monotonic()<deadline: time.sleep(.05)
                 check('state after interruption '+phase,state(admin,k)==expected)
                 check('automatic bounded retry '+phase,apply(w,k)['decision']==('applied' if phase=='before' else 'already_applied') and state(admin,k)==(1,1,1,'DONE'))
+            scoped_target_acceptance(admin,passwords,s,w)
             native(passwords,admin)
             counts=admin.execute("SELECT (SELECT count(*) FROM fixture.receipts),(SELECT count(*) FROM fixture.jobs),(SELECT count(*) FROM fixture.effects),(SELECT count(*) FROM fixture.jobs WHERE state<>'DONE')").fetchone()
-            check('final ledger invariants',counts==(8,8,8,0))
+            check('final ledger invariants',counts==(12,12,12,0))
+            check('final target revisions',
+                  admin.execute('SELECT target_id,revision FROM fixture.targets ORDER BY target_id').fetchall()
+                  ==[('demo-target-a',2),('demo-target-b',1),('demo-target-native',1)])
             print('ALL CHECKS PASSED',counts,flush=True)
 if __name__=='__main__':
     try:
