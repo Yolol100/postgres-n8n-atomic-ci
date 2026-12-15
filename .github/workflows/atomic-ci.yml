@@ -45,3 +45,8 @@ jobs:
           SERVICE_NETWORK: ${{ job.services.postgres.network }}
         run: |
           "$RUNNER_TEMP/atomic-venv/bin/python" acceptance.py
+      - name: Run isolated pilot contract acceptance
+        env:
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+        run: |
+          "$RUNNER_TEMP/atomic-venv/bin/python" pilot/ci_acceptance.py
