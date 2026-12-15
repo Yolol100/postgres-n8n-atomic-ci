@@ -60,7 +60,7 @@ def main():
 
     with psycopg.connect(
         host=host, port=port, dbname="wa_atomic_pilot",
-        user="postgres", password=admin_password,
+        user="postgres", password=admin_password, autocommit=True,
     ) as owner:
         owner.execute(install, prepare=False)
 
